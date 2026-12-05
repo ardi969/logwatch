@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# logwatch — tail + highlight error/warning di log file secara live, dengan warna.
+#
+#   logwatch /var/log/syslog                 # ikuti file secara live (default)
+#   logwatch --no-follow --lines 50 app.log  # tampilkan 50 baris terakhir, lalu keluar
+#   logwatch --level error --pattern 'timeout' app.log
+#   tail -f app.log | logwatch --no-follow   # baca dari stdin kalau tanpa file
+#
+# Hanya membaca — tidak mengubah file log apa pun.
+# Baris tanpa kata level yang dikenali dianggap INFO.
+# Dependensi: bash, tail, awk (GNU awk).
+
+set -euo pipefail
+
+VERSION="1.0.0"
+PROG="$(basename "$0")"
+
+usage() {
+    cat <<EOF
+Usage: $PROG [OPTIONS] [FILE...]
+
+Tail + highlight error/warning di log file secara live, dengan warna.
+
+Kalau FILE tidak diberikan, logwatch membaca dari stdin.
+
+Options:
+  -f, --follow          Ikuti file secara live (tail -F). Ini default.
+      --no-follow       Tampilkan isi lalu keluar (seperti cat + highlight).
+      --lines N         Jumlah baris awal yang ditampilkan (default: 10).
+                        Di mode --no-follow: N baris terakhir.
+      --level LEVEL     Hanya tampilkan baris dengan level >= LEVEL:
+                        debug < info < warn < error. Default: debug
+                        (tampilkan semua). Alias: warning, fatal, critical.
+      --pattern REGEX   Sorot (magenta tebal) teks yang cocok dengan REGEX.
+                        Bisa diulang untuk beberapa pola.
+      --match REGEX     Hanya tampilkan baris yang cocok dengan REGEX
+                        (tidak case-sensitive).
+      --exclude REGEX   Sembunyikan baris yang cocok dengan REGEX
+                        (tidak case-sensitive).
+      --color           Paksa warna walaupun output bukan terminal.
+      --no-color        Matikan warna.
+  -h, --help            Tampilkan bantuan ini.
+      --version         Tampilkan versi.
+
+Level warna: ERROR/FATAL/CRITICAL merah tebal, WARN/WARNING kuning tebal,
+INFO tanpa warna, DEBUG/TRACE redup. Baris tanpa kata level yang dikenali
+dianggap INFO.
+
+Exit code: 0 OK, 1 tidak ada baris yang tampil (hanya mode --no-follow),
+2 salah pakai / file tidak ada / tidak bisa dibaca.
+EOF
+}
+
+die() {
+    printf '%s: %s\n' "$PROG" "$1" >&2
+    exit 2
+}
+
+# --- parsing argumen -------------------------------------------------------
+follow=1
+lines=10
+min_level=1
+match_re=""
+exclude_re=""
+color_mode="auto"   # auto | always | never
+patterns=()
+files=()
+
+while (($# > 0)); do
+    case "$1" in
+        -f|--follow)   follow=1 ;;
+        --no-follow)   follow=0 ;;
+        --lines)
+            [[ $# -ge 2 ]] || die "--lines butuh nilai"
+            [[ "$2" =~ ^[0-9]+$ ]] || die "--lines harus bilangan >= 0 (dapat: $2)"
+            lines="$2"; shift ;;
+        --lines=*)
+            lines="${1#--lines=}"
+            [[ "$lines" =~ ^[0-9]+$ ]] || die "--lines harus bilangan >= 0 (dapat: $lines)" ;;
+        --level)
+            [[ $# -ge 2 ]] || die "--level butuh nilai"
+            case "${2,,}" in
+                debug)   min_level=1 ;;
+                info)    min_level=2 ;;
+                warn|warning) min_level=3 ;;
+                error|fatal|critical) min_level=4 ;;
+                *) die "--level tidak dikenal: $2 (debug|info|warn|error)" ;;
+            esac
+            shift ;;
+        --level=*)
+            case "${1#--level=}" in
+                [Dd][Ee][Bb][Uu][Gg]) min_level=1 ;;
+                [Ii][Nn][Ff][Oo])     min_level=2 ;;
+                [Ww][Aa][Rr][Nn]|[Ww][Aa][Rr][Nn][Ii][Nn][Gg]) min_level=3 ;;
+                [Ee][Rr][Rr][Oo][Rr]|[Ff][Aa][Tt][Aa][Ll]|[Cc][Rr][Ii][Tt][Ii][Cc][Aa][Ll]) min_level=4 ;;
+                *) die "--level tidak dikenal: ${1#--level=} (debug|info|warn|error)" ;;
+            esac ;;
+        --pattern)
+            [[ $# -ge 2 ]] || die "--pattern butuh nilai"
+            patterns+=("$2"); shift ;;
+        --pattern=*)
+            patterns+=("${1#--pattern=}") ;;
+        --match)
+            [[ $# -ge 2 ]] || die "--match butuh nilai"
+            match_re="$2"; shift ;;
+        --match=*)
+            match_re="${1#--match=}" ;;
+        --exclude)
+            [[ $# -ge 2 ]] || die "--exclude butuh nilai"
+            exclude_re="$2"; shift ;;
+        --exclude=*)
+            exclude_re="${1#--exclude=}" ;;
+        --color)     color_mode="always" ;;
+        --no-color)  color_mode="never" ;;
+        -h|--help)   usage; exit 0 ;;
+        --version)   printf '%s %s\n' "$PROG" "$VERSION"; exit 0 ;;
+        --)          shift; files+=("$@"); break ;;
+        -*)          die "opsi tidak dikenal: $1 (lihat --help)" ;;
+        *)           files+=("$1") ;;
+    esac
+    shift
+done
+
+# --- validasi file ---------------------------------------------------------
+# Mode --no-follow: file wajib ada + bisa dibaca (tail biasa gagal kalau tidak).
+# Mode follow: file boleh belum ada — tail -F menunggu sampai file dibuat,
+# tapi file yang sudah ada tetap harus bisa dibaca.
+for f in "${files[@]}"; do
+    if [[ -e "$f" ]]; then
+        [[ -r "$f" ]] || die "file tidak bisa dibaca: $f"
+    elif (( ! follow )); then
+        die "file tidak ada: $f"
+    fi
+done
+
+# --- warna -----------------------------------------------------------------
+use_color=0
+case "$color_mode" in
+    always) use_color=1 ;;
+    never)  use_color=0 ;;
+    auto)   [[ -t 1 ]] && use_color=1 ;;
+esac
+
+# --- program awk: filter + pewarna ------------------------------------------
+# Pola dipisah dengan \034; semua regex dilowercase di BEGIN awk supaya
+# pencocokan --match/--exclude/--pattern tidak case-sensitive.
+pat_str=""
+if ((${#patterns[@]} > 0)); then
+    sep=$'\034'
+    pat_str="${patterns[0]}"
+    for p in "${patterns[@]:1}"; do
+        pat_str+="${sep}${p}"
+    done
+fi
+
+read -r -d '' AWK_PROG <<'AWK_EOF' || true
+function level_of(line,    l) {
+    l = tolower(line)
+    if (l ~ /(^|[^a-z0-9_])(fatal|critical|error)([^a-z0-9_]|$)/) return 4
+    if (l ~ /(^|[^a-z0-9_])(warn|warning)([^a-z0-9_]|$)/) return 3
+    if (l ~ /(^|[^a-z0-9_])(info|information)([^a-z0-9_]|$)/) return 2
+    if (l ~ /(^|[^a-z0-9_])(debug|trace)([^a-z0-9_]|$)/) return 1
+    return 2  # tanpa kata level -> dianggap INFO
+}
+
+function level_color(lvl) {
+    if (lvl >= 4) return "\033[1;31m"  # error: merah tebal
+    if (lvl == 3) return "\033[1;33m"  # warn: kuning tebal
+    if (lvl == 1) return "\033[2m"     # debug: redup
+    return ""                           # info: tanpa warna
+}
+
+# Sorot semua kecocokan pola dengan magenta tebal. Setelah tiap kecocokan,
+# warna baris (color) dipakai lagi supaya sisa baris tetap berwarna level.
+function highlight_patterns(line, color,    out, rest, low, i, best, bestlen, pre) {
+    out = ""; rest = line
+    while (length(rest) > 0) {
+        low = tolower(rest)
+        best = 0; bestlen = 0
+        for (i = 1; i <= npat; i++) {
+            if (match(low, pats[i]) && RSTART > 0 && RLENGTH > 0) {
+                if (best == 0 || RSTART < best || (RSTART == best && RLENGTH > bestlen)) {
+                    best = RSTART; bestlen = RLENGTH
+                }
+            }
+        }
+        if (best == 0 || bestlen == 0) break
+        pre = substr(rest, 1, best - 1)
+        out = out pre "\033[1;35m" substr(rest, best, bestlen) "\033[0m" color
+        rest = substr(rest, best + bestlen)
+    }
+    return out rest
+}
+
+BEGIN {
+    if (pat_str != "") npat = split(pat_str, pats, "\034")
+    # Pencocokan tidak case-sensitive: baris dilowercase sebelum dicocok,
+    # jadi polanya juga dilowercase di sini.
+    match_re = tolower(match_re)
+    exclude_re = tolower(exclude_re)
+    for (i = 1; i <= npat; i++) pats[i] = tolower(pats[i])
+    # Validasi regex di awal: regex tidak valid langsung gagal (gawk:
+    # fatal error, exit 2) dengan pesan jelas, bukan di tengah stream.
+    for (i = 1; i <= npat; i++) match("", pats[i])
+    if (match_re != "") match("", match_re)
+    if (exclude_re != "") match("", exclude_re)
+}
+
+{
+    raw = $0
+    if (exclude_re != "" && tolower(raw) ~ exclude_re) next
+    if (match_re != "" && tolower(raw) !~ match_re) next
+    lvl = level_of(raw)
+    if (lvl < min_level) next
+    line = raw
+    if (use_color) {
+        lc = level_color(lvl)
+        if (npat > 0) line = highlight_patterns(line, lc)
+        line = lc line "\033[0m"
+    }
+    print line
+    printed = 1
+    # Mode follow harus tampil langsung: stdout awk ter-buffer saat
+    # di-pipe, tanpa fflush baris baru baru keluar setelah buffer penuh.
+    if (follow) fflush()
+}
+
+END {
+    if (!follow && !printed) exit 1
+}
+AWK_EOF
+
+awk_args=(
+    -v "min_level=$min_level"
+    -v "pat_str=$pat_str"
+    -v "match_re=$match_re"
+    -v "exclude_re=$exclude_re"
+    -v "use_color=$use_color"
+    -v "follow=$follow"
+)
+
+if ((${#files[@]} == 0)); then
+    # Tanpa file: baca stdin. Follow tidak berlaku untuk stdin.
+    awk "${awk_args[@]}" "$AWK_PROG"
+else
+    if ((follow)); then
+        tail -n "$lines" -F -- "${files[@]}" | awk "${awk_args[@]}" "$AWK_PROG"
+    else
+        tail -n "$lines" -- "${files[@]}" | awk "${awk_args[@]}" "$AWK_PROG"
+    fi
+fi
